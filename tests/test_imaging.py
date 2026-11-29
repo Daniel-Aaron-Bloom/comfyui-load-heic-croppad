@@ -43,6 +43,15 @@ def reference_to_arrays(img):
     return rgb, alpha
 
 
+def _paste(dst, src, x, y):
+    sh, sw = src.shape[:2]
+    dh, dw = dst.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(dw, x + sw), min(dh, y + sh)
+    if x1 > x0 and y1 > y0:
+        dst[y0:y1, x0:x1] = src[y0 - y:y1 - y, x0 - x:x1 - x]
+
+
 def reference_crop_pad(rgb, alpha, box, fill):
     x, y, w, h = box
     ih, iw = rgb.shape[:2]
@@ -57,10 +66,10 @@ def reference_crop_pad(rgb, alpha, box, fill):
         out = rgb[rows[:, None], cols[None, :]]
     else:
         out = np.full((h, w, 3), imaging.PAD_FILLS[fill], np.uint8)
-        imaging._paste(out, rgb, -x, -y)
+        _paste(out, rgb, -x, -y)
     mask = np.ones((h, w), np.float32)
     src_mask = np.zeros((ih, iw), np.float32) if alpha is None else 1.0 - alpha.astype(np.float32) / 255.0
-    imaging._paste(mask, src_mask, -x, -y)
+    _paste(mask, src_mask, -x, -y)
     return out, mask
 
 
@@ -81,9 +90,50 @@ class LeanMatchesReference(unittest.TestCase):
                 box = (x, y, rng.randint(1, 80), rng.randint(1, 60))
                 want, want_mask = reference_crop_pad(rgb, alpha, box, fill)
                 got, got_mask = imaging.crop_pad(rgb, alpha, box, fill)
-                np.testing.assert_array_equal(got, want, (seed, fill, box))
+                want = want.astype(np.float32) / 255.0
+                self.assertEqual(got.dtype, np.float32)
+                np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32), (seed, fill, box))
                 self.assertEqual(got_mask.dtype, np.float32)
                 np.testing.assert_array_equal(got_mask.view(np.uint32), want_mask.view(np.uint32), (seed, fill, box))
+
+    def test_crop_pad_matches_on_every_box_of_a_tiny_image(self):
+        # every placement: no pad, pad on one side, on all, one pixel of
+        # overlap, off the image on one axis only, off it entirely
+        rgb, alpha = noisy(4, 5, 7), noisy(4, 5, 8, 1)[..., 0]
+        for a in (None, alpha):
+            for fill in imaging.PAD_CHOICES:
+                for x in range(-7, 8):
+                    for y in range(-6, 7):
+                        for w in (1, 3, 5, 9):
+                            for h in (1, 2, 4, 8):
+                                want, want_mask = reference_crop_pad(rgb, a, (x, y, w, h), fill)
+                                got, got_mask = imaging.crop_pad(rgb, a, (x, y, w, h), fill)
+                                want = want.astype(np.float32) / 255.0
+                                np.testing.assert_array_equal(
+                                    got.view(np.uint32), want.view(np.uint32), (a is None, fill, x, y, w, h))
+                                np.testing.assert_array_equal(
+                                    got_mask.view(np.uint32), want_mask.view(np.uint32), (a is None, fill, x, y, w, h))
+
+    def test_threaded_bands_give_the_same_bits(self):
+        # force the threaded path on a small image, with several bands per axis
+        # and band edges falling in the margins, on the image and across both
+        saved = imaging._PARALLEL_FROM
+        imaging._PARALLEL_FROM = 0
+        try:
+            rgb, alpha = noisy(300, 200, 3), noisy(300, 200, 4, 1)[..., 0]
+            for a in (None, alpha):
+                for fill in imaging.PAD_CHOICES:
+                    for box in ((-90, -130, 400, 700), (-5, 0, 230, 300), (0, -77, 200, 377),
+                                (150, 250, 300, 400), (20, 20, 100, 200), (0, 0, 200, 300)):
+                        want, want_mask = reference_crop_pad(rgb, a, box, fill)
+                        got, got_mask = imaging.crop_pad(rgb, a, box, fill)
+                        want = want.astype(np.float32) / 255.0
+                        np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32), (fill, box))
+                        np.testing.assert_array_equal(got_mask.view(np.uint32), want_mask.view(np.uint32), (fill, box))
+            view = noisy(500, 40, 5)[5:490, 3:30]
+            np.testing.assert_array_equal(imaging.to_float(view), view.astype(np.float32) / 255.0)
+        finally:
+            imaging._PARALLEL_FROM = saved
 
     def test_to_float_matches_astype_divide_to_the_bit(self):
         for shape in ((1, 1, 3), (7, 5, 3), (300, 3, 3), (513, 2, 3)):     # across the 256-row bands
@@ -209,10 +259,16 @@ class PreviewMatchesReference(unittest.TestCase):
         self.assertEqual(small.size, (27, 40))
 
 
+def u8(x):
+    """A float cut back to the 0..255 values it came from."""
+    return np.rint(x * 255).astype(np.uint8)
+
+
 class CropPad(unittest.TestCase):
     def test_plain_crop_has_no_mask(self):
         rgb = card()
         out, mask = imaging.crop_pad(rgb, None, (5, 6, 10, 8), "gray")
+        out = u8(out)
         self.assertEqual(out.shape, (8, 10, 3))
         np.testing.assert_array_equal(out, rgb[6:14, 5:15])
         self.assertEqual(mask.shape, (8, 10))
@@ -229,6 +285,7 @@ class CropPad(unittest.TestCase):
         rgb = card()
         for fill, value in (("gray", 128), ("black", 0), ("white", 255)):
             out, mask = imaging.crop_pad(rgb, None, (-4, -2, 50, 36), fill)
+            out = u8(out)
             self.assertEqual(out.shape, (36, 50, 3))
             self.assertTrue((out[:2] == value).all(), fill)          # top pad
             self.assertTrue((out[:, :4] == value).all(), fill)       # left pad
@@ -239,6 +296,7 @@ class CropPad(unittest.TestCase):
     def test_edge_pad_repeats_the_border(self):
         rgb = card()
         out, mask = imaging.crop_pad(rgb, None, (-3, -3, 46, 36), "edge")
+        out = u8(out)
         np.testing.assert_array_equal(out[3:33, 3:43], rgb)
         np.testing.assert_array_equal(out[0, 3:43], rgb[0])          # row above = first row
         np.testing.assert_array_equal(out[10, 0], rgb[7, 0])         # left of row 7 = its first pixel

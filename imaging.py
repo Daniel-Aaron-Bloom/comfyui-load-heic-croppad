@@ -6,6 +6,7 @@ tested) without a ComfyUI install.
 
 import io
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -106,19 +107,50 @@ def to_arrays(img):
     return rgb, alpha
 
 
-def to_float(rgb):
+_WORKERS = max(1, min(8, os.cpu_count() or 1))
+_PARALLEL_FROM = 1 << 20      # pixels; below this the threads cost more than they save
+_pool = None
+
+
+def _by_rows(rows, pixels, fn):
+    """Run fn(start, stop) over [0, rows) cut into bands, on a few threads
+    when the job is big enough to pay for it. NumPy releases the GIL while it
+    copies and converts, and on a fresh multi-hundred-MB array most of the
+    time is the OS handing out pages, which threads do side by side. Bands do
+    not overlap, so fn may write its rows freely. Exceptions propagate."""
+    global _pool
+    parts = min(_WORKERS, rows // 64) if pixels >= _PARALLEL_FROM else 1
+    if parts <= 1:
+        return fn(0, rows)
+    if _pool is None:
+        _pool = ThreadPoolExecutor(_WORKERS, thread_name_prefix="croppad")
+    edges = [rows * i // parts for i in range(parts + 1)]
+    for fut in [_pool.submit(fn, edges[i], edges[i + 1]) for i in range(parts)]:
+        fut.result()
+
+
+def _convert(src, dst):
+    """uint8 -> float32 in 0..1 into dst, a band of rows at a time so the
+    cast and the divide both run on rows still in cache."""
+    for y in range(0, src.shape[0], 256):
+        band = dst[y:y + 256]
+        band[...] = src[y:y + 256]
+        band /= 255.0
+
+
+def to_float(rgb, out=None):
     """uint8 HxWx3 -> float32 in 0..1, exactly rgb.astype(float32) / 255.
 
     Written in place and a band of rows at a time: the one-liner builds the
     whole float array twice (1.6 GB at 8192x8192 instead of 0.8 GB), and the
     result is a fresh writable array, which torch.from_numpy needs to be
-    quiet (a crop is a read-only view of the decoded image).
+    quiet (a crop is a read-only view of the decoded image). `out` is a
+    float32 array (or view) of the same shape to write into instead.
     """
-    out = np.empty(rgb.shape, np.float32)
-    for y in range(0, rgb.shape[0], 256):
-        band = out[y:y + 256]
-        band[...] = rgb[y:y + 256]
-        band /= 255.0
+    if out is None:
+        out = np.empty(rgb.shape, np.float32)
+    _by_rows(rgb.shape[0], rgb.shape[0] * rgb.shape[1],
+             lambda a, b: _convert(rgb[a:b], out[a:b]))
     return out
 
 
@@ -141,55 +173,82 @@ def read_size(path):
         return upright_size(img)
 
 
-def _paste(dst, src, x, y):
-    """Copy src into dst, where src's top-left sits at (x, y) in dst; the
-    parts that fall outside dst are dropped."""
-    sh, sw = src.shape[:2]
-    dh, dw = dst.shape[:2]
-    x0, y0 = max(0, x), max(0, y)
-    x1, y1 = min(dw, x + sw), min(dh, y + sh)
-    if x1 > x0 and y1 > y0:
-        dst[y0:y1, x0:x1] = src[y0 - y:y1 - y, x0 - x:x1 - x]
-
-
 def crop_pad(rgb, alpha, box, fill):
     """Cut `box` (x, y, w, h; may overhang the image) out of the image.
 
-    -> (rgb uint8 hxwx3, mask float32 hxw). The mask follows ComfyUI's
-    LoadImage convention (1 = transparent) and is also 1 over all padding,
-    so it doubles as the "area to fill" mask for outpainting.
+    -> (rgb float32 hxwx3 in 0..1, mask float32 hxw). The rgb is what
+    to_float gives for the cut, but it is built in float directly: the pad is
+    only written where there is pad, and the image is converted straight into
+    place, so no uint8 copy of the padded area is made or converted. The mask
+    follows ComfyUI's LoadImage convention (1 = transparent) and is also 1
+    over all padding, so it doubles as the "area to fill" mask for outpainting.
     """
     x, y, w, h = box
     ih, iw = rgb.shape[:2]
 
-    if x >= 0 and y >= 0 and x + w <= iw and y + h <= ih:        # no padding
-        out = rgb[y:y + h, x:x + w]
-        if alpha is None:
-            return out, np.zeros((h, w), np.float32)
-        return out, _mask_of(alpha[y:y + h, x:x + w], np.empty((h, w), np.float32))
-
     # the part of the box that lies on the image, in image and in box coordinates
     x0, y0, x1, y1 = max(0, x), max(0, y), min(iw, x + w), min(ih, y + h)
     overlap = x1 > x0 and y1 > y0
+    tx0, ty0, tx1, ty1 = x0 - x, y0 - y, x1 - x, y1 - y
 
-    if fill == "edge" and overlap:
-        out = np.pad(rgb[y0:y1, x0:x1],
-                     ((y0 - y, y + h - y1), (x0 - x, x + w - x1), (0, 0)), mode="edge")
-    elif fill == "edge":        # no image under the box at all: repeat the nearest edge pixels
-        cols = np.clip(np.arange(x, x + w), 0, iw - 1)
-        rows = np.clip(np.arange(y, y + h), 0, ih - 1)
-        out = rgb[rows[:, None], cols[None, :]]
-    else:
-        out = np.full((h, w, 3), PAD_FILLS[fill], np.uint8)
-        _paste(out, rgb, -x, -y)
-
-    mask = np.ones((h, w), np.float32)                  # padding is 1; the image is cleared below
-    if overlap:
-        under = mask[y0 - y:y1 - y, x0 - x:x1 - x]
+    if overlap and (tx0, ty0, tx1, ty1) == (0, 0, w, h):         # no padding
+        out = to_float(rgb[y0:y1, x0:x1])
         if alpha is None:
-            under[...] = 0.0
+            return out, np.zeros((h, w), np.float32)
+        mask = np.empty((h, w), np.float32)
+        _by_rows(h, h * w, lambda a, b: _mask_of(alpha[y0 + a:y0 + b, x0:x1], mask[a:b]))
+        return out, mask
+
+    if not overlap:     # no image under the box at all
+        if fill == "edge":      # repeat the nearest edge pixels
+            cols = np.clip(np.arange(x, x + w), 0, iw - 1)
+            rows = np.clip(np.arange(y, y + h), 0, ih - 1)
+            out = to_float(rgb[rows[:, None], cols[None, :]])
         else:
-            _mask_of(alpha[y0:y1, x0:x1], under)
+            out = np.full((h, w, 3), np.float32(PAD_FILLS[fill]) / np.float32(255), np.float32)
+        return out, np.ones((h, w), np.float32)
+
+    out = np.empty((h, w, 3), np.float32)
+    mask = np.empty((h, w), np.float32)
+    edge = fill == "edge"
+    const = None if edge else np.float32(PAD_FILLS[fill]) / np.float32(255)
+
+    def band(a, b):
+        """Everything in output rows [a, b) except, for an edge fill, the rows
+        above and below the image: those copy the image's first and last row,
+        which some other band is still converting."""
+        top, bottom = min(b, ty0), max(a, ty1)             # margin rows: [a, top) and [bottom, b)
+        if top > a:
+            mask[a:top] = 1.0
+            if not edge:
+                out[a:top] = const
+        if b > bottom:
+            mask[bottom:b] = 1.0
+            if not edge:
+                out[bottom:b] = const
+        i0, i1 = max(a, ty0), min(b, ty1)                  # rows that hold image
+        if i1 <= i0:
+            return
+        s0, s1 = y0 + i0 - ty0, y0 + i1 - ty0              # the same rows in the source
+        _convert(rgb[s0:s1, x0:x1], out[i0:i1, tx0:tx1])
+        mask[i0:i1, :tx0] = 1.0
+        mask[i0:i1, tx1:] = 1.0
+        if alpha is None:
+            mask[i0:i1, tx0:tx1] = 0.0
+        else:
+            _mask_of(alpha[s0:s1, x0:x1], mask[i0:i1, tx0:tx1])
+        if edge:    # sideways along the image's rows; the corners come with the rows above and below
+            out[i0:i1, :tx0] = out[i0:i1, tx0:tx0 + 1]
+            out[i0:i1, tx1:] = out[i0:i1, tx1 - 1:tx1]
+        else:
+            out[i0:i1, :tx0] = const
+            out[i0:i1, tx1:] = const
+
+    _by_rows(h, h * w, band)
+    if edge:
+        _by_rows(ty0, ty0 * w, lambda a, b: out.__setitem__(slice(a, b), out[ty0:ty0 + 1]))
+        _by_rows(h - ty1, (h - ty1) * w,
+                 lambda a, b: out.__setitem__(slice(ty1 + a, ty1 + b), out[ty1 - 1:ty1]))
     return out, mask
 
 
