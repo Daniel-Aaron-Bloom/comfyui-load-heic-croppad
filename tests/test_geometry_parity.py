@@ -12,8 +12,8 @@ import unittest
 HERE = os.path.dirname(__file__)
 sys.path.insert(0, os.path.join(HERE, ".."))
 
-from geometry import (conform_box, default_box, default_size, parse_aspect,  # noqa: E402
-                      snap_size)
+from geometry import (clamp_window, conform_box, conform_in, default_box,  # noqa: E402
+                      default_size, fit_box, fit_size, parse_aspect, snap_size)
 
 RATIOS = [None] + [parse_aspect(t) for t in (
     "1:1", "5:4", "4:3", "3:2", "16:9", "21:9", "4:5", "3:4", "2:3", "9:16", "9:21",
@@ -60,6 +60,37 @@ class Parity(unittest.TestCase):
             expected += [want, True]
         got = _js(cases)
         for case, want, have in zip(cases, expected, got):
+            self.assertEqual(have, want, case)
+
+    def test_crop_then_pad_geometry_agrees(self):
+        rng = random.Random(11)
+        cases, expected = [], []
+        for _ in range(4000):
+            ratio, n = rng.choice(RATIOS), rng.choice(MULTIPLES)
+            r = list(ratio) if ratio else None
+            w, h = rng.randint(1, 9000), rng.randint(1, 9000)
+            iw, ih = rng.randint(1, 9000), rng.randint(1, 9000)
+            win = (rng.randint(-100, 9000), rng.randint(-100, 9000), w, h)
+            cases += [
+                {"fn": "fit", "w": w, "h": h, "ratio": r, "n": n},
+                {"fn": "fit_box", "win": dict(zip("xywh", win)), "ratio": r, "n": n},
+                {"fn": "window", "box": dict(zip("xywh", win)), "iw": iw, "ih": ih},
+                {"fn": "window", "box": None, "iw": iw, "ih": ih},
+            ]
+            expected += [list(fit_size(w, h, ratio, n)), list(fit_box(win, ratio, n)),
+                         list(clamp_window(win, iw, ih)), list(clamp_window(None, iw, ih))]
+            cw, ch = rng.randint(1, 3000), rng.randint(1, 3000)
+            area = (rng.randint(-3000, 3000), rng.randint(-3000, 3000), rng.randint(1, 3000), rng.randint(1, 3000))
+            pads = [rng.choice(PADS) for _ in range(4)]
+            window = (rng.randint(0, 500), rng.randint(0, 500), cw, ch)
+            try:
+                want = list(conform_in(area, window, ratio, n, tuple(pads)))
+            except ValueError:
+                continue
+            cases.append({"fn": "conform_in", "box": dict(zip("xywh", area)),
+                          "win": dict(zip("xywh", window)), "ratio": r, "n": n, "pads": pads})
+            expected.append(want)
+        for case, want, have in zip(cases, expected, _js(cases)):
             self.assertEqual(have, want, case)
 
     def test_aspect_parsing_agrees(self):

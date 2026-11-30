@@ -112,6 +112,48 @@ def default_box(iw, ih, ratio, n):
     return (iw - w) // 2, (ih - h) // 2, w, h
 
 
+def _ceil_div(a, b):
+    return -(-a // b)
+
+
+def fit_size(cw, ch, ratio, n):
+    """The smallest valid (w, h) that holds a cw x ch area: multiples of n, and
+    the aspect ratio when one is set. Where snap_size picks the NEAREST valid
+    size, this never goes below the area, so nothing in it is cut off. It is a
+    size snap_size leaves alone."""
+    if ratio is None:
+        return max(1, _ceil_div(cw, n)) * n, max(1, _ceil_div(ch, n)) * n
+    a, b = ratio
+    want_w, want_h = max(1, _ceil_div(cw, n)), max(1, _ceil_div(ch, n))
+    if a >= b:
+        # the short side q, in multiples; the long side is _rnd(q * a, b)
+        q = max(1, want_h, _ceil_div(b * (2 * want_w - 1), 2 * a))
+        while _rnd(q * a, b) < want_w:      # the bound above is exact; this is belt and braces
+            q += 1
+        return max(1, _rnd(q * a, b)) * n, q * n
+    p = max(1, want_w, _ceil_div(a * (2 * want_h - 1), 2 * b))
+    while _rnd(p * b, a) < want_h:
+        p += 1
+    return p * n, max(1, _rnd(p * b, a)) * n
+
+
+def fit_box(win, ratio, n):
+    """fit_size around the window (x, y, w, h), centered on it."""
+    x, y, w, h = win
+    fw, fh = fit_size(w, h, ratio, n)
+    return x + (w - fw) // 2, y + (h - fh) // 2, fw, fh
+
+
+def clamp_window(box, iw, ih):
+    """A crop window (x, y, w, h) moved and shrunk to lie inside the image.
+    None is the whole image."""
+    if box is None:
+        return 0, 0, iw, ih
+    x, y, w, h = box
+    w, h = max(1, min(iw, w)), max(1, min(ih, h))
+    return max(0, min(iw - w, x)), max(0, min(ih - h, y)), w, h
+
+
 def _axis(pos, size, img, before, after):
     """Start of a box of `size` along one axis of an `img`-long image, moved
     the least that keeps it legal: at least one pixel of the image inside, and
@@ -149,26 +191,16 @@ def conform_box(box, iw, ih, ratio, n, pads=None):
     return x, y, w, h
 
 
-def parse_crop(text, iw, ih):
-    """Stored crop JSON -> box in this image's pixels, or None if empty.
+def conform_in(box, win, ratio, n, pads=None):
+    """conform_box with the window (x, y, w, h) standing in for the image: the
+    box must overlap it, and `pads` are measured from its edges."""
+    wx, wy, ww, wh = win
+    x, y, w, h = conform_box((box[0] - wx, box[1] - wy, box[2], box[3]), ww, wh, ratio, n, pads)
+    return x + wx, y + wy, w, h
 
-    The JSON is {"x","y","w","h","iw","ih"} in source pixels, where iw/ih are
-    the image size the box was drawn on. If the file was since swapped for one
-    of another size the box is scaled to the new one rather than misplaced.
-    """
-    if not text or not text.strip():
-        return None
-    if len(text) > 4096:
-        raise ValueError("Crop data is too long")
-    try:
-        d = json.loads(text)
-        x, y, w, h = (int(d[k]) for k in ("x", "y", "w", "h"))
-        siw = int(d.get("iw", iw))
-        sih = int(d.get("ih", ih))
-        if w < 1 or h < 1 or siw < 1 or sih < 1:
-            raise ValueError
-    except (ValueError, KeyError, TypeError, AttributeError):
-        raise ValueError("Crop data is not valid; clear the crop on the node.") from None
+
+def _scaled(box, iw, ih, siw, sih):
+    x, y, w, h = box
     if (siw, sih) != (iw, ih):
         x = _rnd(x * iw, siw)
         y = _rnd(y * ih, sih)
@@ -177,9 +209,63 @@ def parse_crop(text, iw, ih):
     return x, y, w, h
 
 
+def _box_of(d):
+    x, y, w, h = (int(d[k]) for k in ("x", "y", "w", "h"))
+    if w < 1 or h < 1:
+        raise ValueError
+    return x, y, w, h
+
+
+def parse_crops(text, iw, ih):
+    """Stored crop JSON -> (box, window), each in this image's pixels or None.
+
+    The JSON is {"x","y","w","h","iw","ih"} in source pixels, where iw/ih are
+    the image size the box was drawn on, and optionally "crop": {"x","y","w",
+    "h"}, the window of the image that is kept by the crop-then-pad node. If the
+    file was since swapped for one of another size both are scaled to the new
+    one rather than misplaced. The box may be absent when there is a window.
+    """
+    if not text or not text.strip():
+        return None, None
+    if len(text) > 4096:
+        raise ValueError("Crop data is too long")
+    try:
+        d = json.loads(text)
+        siw = int(d.get("iw", iw))
+        sih = int(d.get("ih", ih))
+        if siw < 1 or sih < 1:
+            raise ValueError
+        window = _box_of(d["crop"]) if d.get("crop") is not None else None
+        box = None if window and not any(k in d for k in "xywh") else _box_of(d)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("Crop data is not valid; clear the crop on the node.") from None
+    return (box and _scaled(box, iw, ih, siw, sih)), (window and _scaled(window, iw, ih, siw, sih))
+
+
+def parse_crop(text, iw, ih):
+    """The box of parse_crops, or None if there is none."""
+    return parse_crops(text, iw, ih)[0]
+
+
 def resolve_box(text, iw, ih, ratio, n, pads=None):
     """The box the node will actually cut for these widget values."""
     box = parse_crop(text, iw, ih)
     if box is None:
         box = default_box(iw, ih, ratio, n)
     return conform_box(box, iw, ih, ratio, n, pads)
+
+
+def resolve_boxes(text, iw, ih, ratio, n, pads=None):
+    """Crop-then-pad node: -> (window, box).
+
+    The window is the part of the image that is kept (the whole image when none
+    is drawn). The box is the output area, which only it must snap to the ratio
+    and multiple. It is placed against the window, not the image: it must
+    overlap it, and `pads` are how far it may extend past the window's edges.
+    With no box drawn it is the smallest valid area around the window.
+    """
+    box, window = parse_crops(text, iw, ih)
+    window = clamp_window(window, iw, ih)
+    if box is None:
+        box = fit_box(window, ratio, n)
+    return window, conform_in(box, window, ratio, n, pads)

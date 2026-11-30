@@ -95,6 +95,36 @@ export function defaultBox(iw, ih, ratio, n) {
     return { x: div(iw - w, 2), y: div(ih - h, 2), w, h };
 }
 
+const ceilDiv = (a, b) => -div(-a, b);
+
+// Smallest valid [w, h] that holds a cw x ch area (see fit_size).
+export function fitSize(cw, ch, ratio, n) {
+    if (!ratio) return [Math.max(1, ceilDiv(cw, n)) * n, Math.max(1, ceilDiv(ch, n)) * n];
+    const [a, b] = ratio;
+    const wantW = Math.max(1, ceilDiv(cw, n)), wantH = Math.max(1, ceilDiv(ch, n));
+    if (a >= b) {
+        let q = Math.max(1, wantH, ceilDiv(b * (2 * wantW - 1), 2 * a));
+        while (rnd(q * a, b) < wantW) q += 1;
+        return [Math.max(1, rnd(q * a, b)) * n, q * n];
+    }
+    let p = Math.max(1, wantW, ceilDiv(a * (2 * wantH - 1), 2 * b));
+    while (rnd(p * b, a) < wantH) p += 1;
+    return [p * n, Math.max(1, rnd(p * b, a)) * n];
+}
+
+// fitSize around the window {x, y, w, h}, centered on it.
+export function fitBox(win, ratio, n) {
+    const [w, h] = fitSize(win.w, win.h, ratio, n);
+    return { x: win.x + div(win.w - w, 2), y: win.y + div(win.h - h, 2), w, h };
+}
+
+// A crop window moved and shrunk to lie inside the image; null is all of it.
+export function clampWindow(box, iw, ih) {
+    if (!box) return { x: 0, y: 0, w: iw, h: ih };
+    const w = Math.max(1, Math.min(iw, box.w)), h = Math.max(1, Math.min(ih, box.h));
+    return { x: Math.max(0, Math.min(iw - w, box.x)), y: Math.max(0, Math.min(ih - h, box.y)), w, h };
+}
+
 // pads = [left, top, right, bottom]: the most a box may hang over each edge of
 // the image. NO_LIMIT is "unlimited" (the size limit is what stops it).
 export const NO_LIMIT = [MAX_SIDE, MAX_SIDE, MAX_SIDE, MAX_SIDE];
@@ -133,6 +163,12 @@ export function conformBox(box, iw, ih, ratio, n, pads = NO_LIMIT) {
         y: Math.max(-(h - 1), Math.min(ih - 1, box.y)),
         w, h,
     };
+}
+
+// conformBox with the window {x, y, w, h} standing in for the image.
+export function conformIn(box, win, ratio, n, pads = NO_LIMIT) {
+    const b = conformBox({ ...box, x: box.x - win.x, y: box.y - win.y }, win.w, win.h, ratio, n, pads);
+    return { ...b, x: b.x + win.x, y: b.y + win.y };
 }
 
 export function fits(box) {

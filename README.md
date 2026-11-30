@@ -47,6 +47,23 @@ These are all under the node's **Advanced** section.
 Outputs: `image`, and `mask`, which is 1 over transparent pixels **and over all
 padding**, so it can drive an outpainting/inpainting step directly.
 
+## Load Image (HEIC) Crop, then Pad
+
+A second node with the same options, for when you want to crop first and then
+pad the crop out to a size. Its preview has **Crop** and **Pad** tabs. *Crop*
+edits an orange box: any size and shape, kept inside the image (it ignores
+`aspect_ratio` and `multiple_of`). *Pad* edits the blue box as above, but only
+that box follows the ratio and multiple, and it is placed against the crop
+instead of the image: it must overlap the crop, and the output is the blue box
+with the crop's pixels where they lie and `pad_fill` everywhere else. Nothing of
+the image outside the crop shows, even where the blue box covers it.
+
+With no blue box drawn it is the smallest valid size that holds the crop,
+centered on it (a 500×300 crop at `1:1` and a multiple of 64 becomes 512×512);
+with neither drawn, the whole image is padded up the same way. `max_pad_*` are
+measured from the crop's edges, `edge` fill repeats the crop's border, and the
+mask is also 1 everywhere outside the crop.
+
 ## Notes
 
 - HEIC previews are decoded on a worker thread, downscaled, cached and

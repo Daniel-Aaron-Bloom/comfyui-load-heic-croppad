@@ -3,13 +3,13 @@ import { api } from "../../scripts/api.js";
 import { CropEditor } from "./editor.js";
 import { parseAspect } from "./geometry.js";
 
-const NODE = "LoadImageHEICCropPad";
+const NODES = { LoadImageHEICCropPad: false, LoadImageHEICCropThenPad: true };   // name -> has a crop box
 const MIN_EDITOR_HEIGHT = 220;
 const PAD_LIMITS = ["max_pad_left", "max_pad_top", "max_pad_right", "max_pad_bottom"];
 const MAX_SIDE = 16384;      // geometry.js MAX_SIDE: no limit
 const editors = new Set();   // every live node's editor, for the zoom hook in setup() below
 
-function setup(node) {
+function setup(node, cropFirst) {
     const widget = (name) => node.widgets.find((w) => w.name === name);
     const image = widget("image");
     const crop = widget("crop");
@@ -40,7 +40,7 @@ function setup(node) {
         position: "relative", width: "100%", height: "100%",
         minHeight: `${MIN_EDITOR_HEIGHT}px`, overflow: "hidden",
     });
-    const editor = new CropEditor(container, (rect) => writeCrop(rect));
+    const editor = new CropEditor(container, (state) => writeCrop(state));
     editors.add(editor);
     const editorWidget = node.addDOMWidget("crop_editor", "croppad_editor", container, {
         serialize: false,
@@ -51,23 +51,30 @@ function setup(node) {
 
     let size = null;   // true pixel size of the loaded image {w, h}
 
+    // `crop` holds {x, y, w, h, iw, ih} for the area, plus {crop: {x, y, w, h}}
+    // for the part of the image kept (the crop-then-pad node). Either may be
+    // missing. Like the node, scale both if the image was swapped for another size.
     function readCrop() {
+        const none = { rect: null, crop: null };
         try {
             const d = crop.value ? JSON.parse(crop.value) : null;
-            if (!d || !(d.w > 0) || !(d.h > 0)) return null;
-            // A box drawn on another-sized image: scale it, as the node does.
+            if (!d) return none;
             const sx = size && d.iw ? size.w / d.iw : 1;
             const sy = size && d.ih ? size.h / d.ih : 1;
-            return { x: Math.round(d.x * sx), y: Math.round(d.y * sy),
-                     w: Math.max(1, Math.round(d.w * sx)), h: Math.max(1, Math.round(d.h * sy)) };
+            const scaled = (b) => b && b.w > 0 && b.h > 0
+                ? { x: Math.round(b.x * sx), y: Math.round(b.y * sy),
+                    w: Math.max(1, Math.round(b.w * sx)), h: Math.max(1, Math.round(b.h * sy)) }
+                : null;
+            return { rect: scaled(d), crop: scaled(d.crop) };
         } catch {
-            return null;
+            return none;
         }
     }
 
-    function writeCrop(rect) {
-        crop.value = rect && size
-            ? JSON.stringify({ x: rect.x, y: rect.y, w: rect.w, h: rect.h, iw: size.w, ih: size.h })
+    function writeCrop({ rect, crop: window } = {}) {
+        const box = (b) => ({ x: b.x, y: b.y, w: b.w, h: b.h });
+        crop.value = (rect || window) && size
+            ? JSON.stringify({ ...(rect && box(rect)), iw: size.w, ih: size.h, ...(window && { crop: box(window) }) })
             : "";
         node.graph?.change?.();
         node.setDirtyCanvas(true, true);
@@ -108,7 +115,10 @@ function setup(node) {
             if (id !== loadId) return;               // a newer pick superseded this one
             size = { w, h };
             applyConstraints();
-            editor.setRect(readCrop());
+            const saved = readCrop();
+            editor.setTwoBox(cropFirst);
+            editor.setRect(saved.rect);
+            editor.setCrop(saved.crop);
             editor.setImage(bitmap, w, h);
         } catch (err) {
             if (id !== loadId) return;
@@ -129,13 +139,14 @@ function setup(node) {
     };
 
     wrap(image, () => {
-        writeCrop(null);
+        writeCrop();
         editor.setRect(null);
+        editor.setCrop(null);
         loadPreview();
     });
     const reshape = () => {
         applyConstraints();
-        if (editor.reshape()) writeCrop(editor.rect);
+        if (editor.reshape()) writeCrop(editor.state());
     };
     wrap(aspect, reshape);
     wrap(multiple, reshape);
@@ -224,11 +235,12 @@ app.registerExtension({
         };
     },
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (nodeData.name !== NODE) return;
+        if (!(nodeData.name in NODES)) return;
+        const cropFirst = NODES[nodeData.name];
         const onNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             const r = onNodeCreated?.apply(this, arguments);
-            setup(this);
+            setup(this, cropFirst);
             return r;
         };
     },

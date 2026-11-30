@@ -6,7 +6,7 @@ import torch
 import folder_paths
 
 from . import imaging
-from .geometry import MAX_SIDE, parse_aspect, parse_crop, resolve_box
+from .geometry import MAX_SIDE, parse_aspect, parse_crops, resolve_box, resolve_boxes
 
 
 def input_path(name):
@@ -45,6 +45,11 @@ PAD_SIDES = ("left", "top", "right", "bottom")
 
 
 class LoadImageHEICCropPad:
+    # True on the subclass below: a crop box first, then the area pads out
+    # around that crop instead of cutting straight from the image.
+    CROP_FIRST = False
+    PAD_FROM = "image"       # what max_pad_* are measured from, for the tooltips
+
     CATEGORY = "image"
     FUNCTION = "load"
     RETURN_TYPES = ("IMAGE", "MASK")
@@ -100,10 +105,10 @@ class LoadImageHEICCropPad:
                     "default": MAX_SIDE, "min": 0, "max": MAX_SIDE, "step": 1,
                     "advanced": True,
                     "tooltip": "The most the area may extend past the "
-                               "image's %s edge, in pixels. 0 never pads "
+                               "%s's %s edge, in pixels. 0 never pads "
                                "that side; the default is no limit. If the "
                                "area cannot fit, the node errors instead of "
-                               "resizing it." % side,
+                               "resizing it." % (cls.PAD_FROM, side),
                 }) for side in PAD_SIDES
             },
         }
@@ -114,8 +119,12 @@ class LoadImageHEICCropPad:
         rgb, alpha = imaging.load_arrays(input_path(image))
         ih, iw = rgb.shape[:2]
         pads = (max_pad_left, max_pad_top, max_pad_right, max_pad_bottom)
-        box = resolve_box(crop, iw, ih, parse_aspect(aspect_ratio), multiple_of, pads)
-        out, mask = imaging.crop_pad(rgb, alpha, box, pad_fill)
+        ratio = parse_aspect(aspect_ratio)
+        if self.CROP_FIRST:
+            window, box = resolve_boxes(crop, iw, ih, ratio, multiple_of, pads)
+        else:
+            window, box = None, resolve_box(crop, iw, ih, ratio, multiple_of, pads)
+        out, mask = imaging.crop_pad(rgb, alpha, box, pad_fill, window)
         out = torch.from_numpy(out)[None]
         return (out, torch.from_numpy(mask)[None])
 
@@ -144,11 +153,35 @@ class LoadImageHEICCropPad:
         if not 1 <= multiple_of <= 512:
             return "multiple_of must be between 1 and 512"
         try:
-            parse_crop(crop, 1, 1)
+            parse_crops(crop, 1, 1)
         except ValueError as exc:
             return str(exc)
         return True
 
 
-NODE_CLASS_MAPPINGS = {"LoadImageHEICCropPad": LoadImageHEICCropPad}
-NODE_DISPLAY_NAME_MAPPINGS = {"LoadImageHEICCropPad": "Load Image (HEIC) Crop & Pad"}
+class LoadImageHEICCropThenPad(LoadImageHEICCropPad):
+    CROP_FIRST = True
+    PAD_FROM = "crop"
+    OUTPUT_TOOLTIPS = (
+        "The crop, padded out to the area drawn on the node.",
+        "1 where the image is transparent, outside the crop, or padded, else 0.",
+    )
+    DESCRIPTION = (
+        "Loads an image (HEIC/HEIF included), crops it, then pads the crop "
+        "out to a size. The Crop tab on the node's preview draws the crop: "
+        "any shape, inside the image. The Pad tab draws the output area, "
+        "which alone follows aspect_ratio and multiple_of and may extend "
+        "past the crop; whatever it covers outside the crop is filled, not "
+        "image. With no area drawn it is the smallest valid size that holds "
+        "the crop, centered on it."
+    )
+
+
+NODE_CLASS_MAPPINGS = {
+    "LoadImageHEICCropPad": LoadImageHEICCropPad,
+    "LoadImageHEICCropThenPad": LoadImageHEICCropThenPad,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "LoadImageHEICCropPad": "Load Image (HEIC) Crop & Pad",
+    "LoadImageHEICCropThenPad": "Load Image (HEIC) Crop, then Pad",
+}

@@ -24,6 +24,13 @@ const out = cases.map((c) => {
             const b = g.conformBox(c.box, c.iw, c.ih, c.ratio, c.n, c.pads);
             return g.padsOk(b, c.iw, c.ih, c.pads);
         }
+        case "fit": return g.fitSize(c.w, c.h, c.ratio, c.n);
+        case "fit_box": { const b = g.fitBox(c.win, c.ratio, c.n); return [b.x, b.y, b.w, b.h]; }
+        case "window": { const b = g.clampWindow(c.box, c.iw, c.ih); return [b.x, b.y, b.w, b.h]; }
+        case "conform_in": {
+            const b = g.conformIn(c.box, c.win, c.ratio, c.n, c.pads);
+            return [b.x, b.y, b.w, b.h];
+        }
         case "aspect":
             try { return g.parseAspect(c.text); } catch { return { error: true }; }
         case "within": return g.snapWithin(c.w, c.h, c.ratio, c.n, c.maxW, c.maxH);

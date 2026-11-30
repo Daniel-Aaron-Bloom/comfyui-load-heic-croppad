@@ -5,8 +5,9 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from geometry import (MAX_SIDE, conform_box, default_box, default_size,  # noqa: E402
-                      parse_aspect, parse_crop, resolve_box, snap_size)
+from geometry import (MAX_SIDE, clamp_window, conform_box, default_box,  # noqa: E402
+                      default_size, fit_box, fit_size, parse_aspect, parse_crop,
+                      parse_crops, resolve_box, resolve_boxes, snap_size)
 
 # the ratios the node used to offer in a dropdown
 COMMON = {name: parse_aspect(name) for name in (
@@ -197,6 +198,76 @@ class ParseCrop(unittest.TestCase):
     def test_resolve_snaps_a_hand_edited_box(self):
         self.assertEqual(resolve_box('{"x":10,"y":10,"w":1001,"h":777}', 4000, 3000, None, 64),
                          (10, 10, 1024, 768))
+
+
+class FitSize(unittest.TestCase):
+    def test_rounds_up_to_the_multiple_and_the_ratio(self):
+        self.assertEqual(fit_size(500, 300, None, 64), (512, 320))
+        self.assertEqual(fit_size(500, 300, (1, 1), 64), (512, 512))
+        self.assertEqual(fit_size(512, 512, (1, 1), 64), (512, 512))     # already valid: untouched
+        self.assertEqual(fit_size(1, 1, None, 8), (8, 8))
+
+    def test_always_holds_the_area_and_is_a_valid_size(self):
+        rng = random.Random(3)
+        for _ in range(3000):
+            ratio, n = rng.choice(RATIOS), rng.choice([1, 8, 14, 64, 512])
+            cw, ch = rng.randint(1, 4000), rng.randint(1, 4000)
+            w, h = fit_size(cw, ch, ratio, n)
+            self.assertTrue(w >= cw and h >= ch, (cw, ch, ratio, n))
+            self.assertEqual(snap_size(w, h, ratio, n), (w, h))
+
+    def test_is_centered_on_the_window(self):
+        self.assertEqual(fit_box((100, 200, 500, 300), None, 64), (94, 190, 512, 320))
+
+
+class CropThenPad(unittest.TestCase):
+    CROP = '{"crop":{"x":100,"y":100,"w":500,"h":300}}'
+
+    def test_window_is_kept_inside_the_image(self):
+        self.assertEqual(clamp_window(None, 40, 30), (0, 0, 40, 30))
+        self.assertEqual(clamp_window((-5, 20, 100, 8), 40, 30), (0, 20, 40, 8))
+        self.assertEqual(clamp_window((35, 25, 10, 10), 40, 30), (30, 20, 10, 10))
+
+    def test_no_crop_and_no_box_pads_the_whole_image_up(self):
+        window, box = resolve_boxes("", 1000, 800, (1, 1), 64)
+        self.assertEqual(window, (0, 0, 1000, 800))
+        self.assertEqual(box, (-12, -112, 1024, 1024))
+
+    def test_crop_alone_is_padded_to_the_ratio_and_multiple(self):
+        window, box = resolve_boxes(self.CROP, 1000, 800, (1, 1), 64)
+        self.assertEqual(window, (100, 100, 500, 300))
+        self.assertEqual(box, (94, -6, 512, 512))      # centered on the crop, not on the image
+
+    def test_the_crop_itself_is_not_snapped(self):
+        window, _ = resolve_boxes(self.CROP, 1000, 800, (16, 9), 64)
+        self.assertEqual(window, (100, 100, 500, 300))
+
+    def test_box_is_conformed_and_measured_against_the_crop(self):
+        text = '{"x":0,"y":0,"w":600,"h":400,"crop":{"x":100,"y":100,"w":500,"h":300}}'
+        _, box = resolve_boxes(text, 1000, 800, None, 64)
+        self.assertEqual(box, (0, 0, 576, 384))
+        # no padding allowed on the left or top: the box is pushed in to the crop's edge
+        _, box = resolve_boxes(text, 1000, 800, None, 64, (0, 0, 16384, 16384))
+        self.assertEqual(box[:2], (100, 100))
+
+    def test_box_that_misses_the_crop_is_an_error_when_it_cannot_fit(self):
+        with self.assertRaises(ValueError):
+            resolve_boxes(self.CROP, 1000, 800, (1, 1), 64, (0, 0, 0, 0))     # needs 512x512 from 500x300
+
+    def test_crop_is_scaled_to_a_replaced_image(self):
+        text = '{"x":0,"y":0,"w":100,"h":100,"iw":1000,"ih":1000,"crop":{"x":100,"y":100,"w":500,"h":300}}'
+        self.assertEqual(parse_crops(text, 500, 500), ((0, 0, 50, 50), (50, 50, 250, 150)))
+
+    def test_plain_parse_ignores_the_crop_and_the_old_format_still_loads(self):
+        text = '{"x":1,"y":2,"w":3,"h":4,"crop":{"x":0,"y":0,"w":9,"h":9}}'
+        self.assertEqual(parse_crop(text, 100, 100), (1, 2, 3, 4))
+        self.assertEqual(parse_crops('{"x":1,"y":2,"w":3,"h":4}', 100, 100), ((1, 2, 3, 4), None))
+
+    def test_garbage_crop_is_an_error(self):
+        for bad in ('{"crop":{"x":1}}', '{"crop":{"x":0,"y":0,"w":0,"h":4}}', '{"crop":"a"}', '{}',
+                    '{"x":1,"crop":{"x":0,"y":0,"w":4,"h":4}}'):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_crops(bad, 100, 100)
 
 
 if __name__ == "__main__":

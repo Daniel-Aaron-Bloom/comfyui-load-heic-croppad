@@ -319,6 +319,33 @@ class CropPad(unittest.TestCase):
         self.assertTrue((mask[:, 5:15] == 1).all())    # transparent image columns
         self.assertTrue((mask[:, 15:] == 0).all())
 
+    def test_window_pads_around_the_crop_not_the_image(self):
+        rgb = card()
+        # keep columns 10..30, rows 5..15; the output is 30x20 with that placed at (5, 3)
+        out, mask = imaging.crop_pad(rgb, None, (5, 2, 30, 20), "gray", (10, 5, 20, 10))
+        out = u8(out)
+        np.testing.assert_array_equal(out[3:13, 5:25], rgb[5:15, 10:30])
+        self.assertTrue((out[:3] == 128).all() and (out[:, :5] == 128).all())      # not the image beyond the crop
+        self.assertEqual(mask[3:13, 5:25].max(), 0)
+        self.assertEqual(mask.sum(), 30 * 20 - 20 * 10)
+
+    def test_window_with_edge_fill_repeats_the_crops_border(self):
+        rgb = card()
+        out, _ = imaging.crop_pad(rgb, None, (8, 4, 24, 12), "edge", (10, 5, 20, 10))
+        out = u8(out)
+        np.testing.assert_array_equal(out[1:11, 2:22], rgb[5:15, 10:30])
+        np.testing.assert_array_equal(out[5, 0], rgb[8, 10])          # left of a crop row = its first pixel
+        np.testing.assert_array_equal(out[0, 0], rgb[5, 10])          # corner
+
+    def test_window_keeps_the_crops_alpha(self):
+        alpha = np.full((30, 40), 255, np.uint8)
+        alpha[:, :12] = 0
+        _, mask = imaging.crop_pad(card(), alpha, (8, 0, 24, 30), "gray", (10, 0, 20, 30))
+        self.assertTrue((mask[:, :2] == 1).all())       # padding
+        self.assertTrue((mask[:, 2:4] == 1).all())      # transparent columns 10, 11
+        self.assertTrue((mask[:, 4:22] == 0).all())
+        self.assertTrue((mask[:, 22:] == 1).all())
+
 
 class Files(unittest.TestCase):
     def setUp(self):

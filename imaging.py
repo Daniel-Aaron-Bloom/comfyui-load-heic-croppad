@@ -173,8 +173,13 @@ def read_size(path):
         return upright_size(img)
 
 
-def crop_pad(rgb, alpha, box, fill):
+def crop_pad(rgb, alpha, box, fill, window=None):
     """Cut `box` (x, y, w, h; may overhang the image) out of the image.
+
+    `window` (x, y, w, h, inside the image) keeps only that part of the image:
+    the rest is treated as not there, so the box pads around the window rather
+    than around the image (an edge fill repeats the window's border). The
+    window is a view; nothing is copied.
 
     -> (rgb float32 hxwx3 in 0..1, mask float32 hxw). The rgb is what
     to_float gives for the cut, but it is built in float directly: the pad is
@@ -184,6 +189,11 @@ def crop_pad(rgb, alpha, box, fill):
     over all padding, so it doubles as the "area to fill" mask for outpainting.
     """
     x, y, w, h = box
+    if window is not None:
+        wx, wy, ww, wh = window
+        rgb = rgb[wy:wy + wh, wx:wx + ww]
+        alpha = None if alpha is None else alpha[wy:wy + wh, wx:wx + ww]
+        x, y = x - wx, y - wy
     ih, iw = rgb.shape[:2]
 
     # the part of the box that lies on the image, in image and in box coordinates
